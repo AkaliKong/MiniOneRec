@@ -14,11 +14,8 @@ def gao(path, item_path):
         path = [path]
     if item_path.endswith(".txt"):
         item_path = item_path[:-4]
-    CC=0
-        
-    
-    f = open(f"{item_path}.txt", 'r')
-    items = f.readlines()
+    with open(f"{item_path}.txt", 'r') as f:
+        items = f.readlines()
     # item_names = [ _[:-len(_.split('\t')[-1])].strip() for _ in items]
     item_names= [_.split('\t')[0].strip() for _ in items]
     item_ids = [_ for _ in range(len(item_names))]
@@ -33,8 +30,9 @@ def gao(path, item_path):
 
     result_dict = dict()
     topk_list = [1, 3, 5, 10, 20, 50]
-    n_beam = -1
     for p in path:
+        CC = 0
+        n_beam = -1
         result_dict[p] = {
             "NDCG": [],
             "HR": [],
