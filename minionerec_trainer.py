@@ -77,6 +77,22 @@ if is_wandb_available():
 RewardFunc = Union[str, PreTrainedModel, Callable[[list, list], list[float]]]
 
 
+def select_candidates(completions, target, count):
+    """Keep hits first, then sample other responses in rounds by frequency."""
+    if len(completions) < count:
+        raise ValueError("Too few candidates for a complete generation group")
+    by_text = defaultdict(list)
+    for i, completion in enumerate(completions):
+        by_text[completion.strip(' "\n')].append(i)
+    hits = by_text.pop(target.strip(' "\n'), [])
+    others = sorted(by_text.values(), key=len, reverse=True)
+    for rank in range(max(map(len, others), default=0)):
+        if len(hits) >= count:
+            break
+        hits.extend(indices[rank] for indices in others if rank < len(indices))
+    return hits[:count]
+
+
 class RepeatRandomSampler(Sampler):
     """
     Sampler that repeats the indices of a dataset N times.
@@ -376,8 +392,11 @@ class ReReTrainer(Trainer):
             optimizers=optimizers,
         )
 
-        self.prompt2history = prompt2history
-        self.history2target = history2target
+        if prompt2history is not None or history2target is not None:
+            warnings.warn(
+                "Legacy lookup maps are ignored. Pass each reference in the target or completion column.",
+                FutureWarning,
+            )
         self.add_gt = add_gt
         self.beam_search = beam_search
         self.info_file = info_file
@@ -597,7 +616,7 @@ class ReReTrainer(Trainer):
         # In GRPOTrainer, we preprocess data, so using the model's signature columns doesn't work.
         # Instead, we set them to the columns expected by the `training_step` method, hence the override.
         if self._signature_columns is None:
-            self._signature_columns = ["prompt"]
+            self._signature_columns = ["prompt", "target", "completion", "history_ids"]
 
     # def _get_train_sampler(self,  *args, **kwargs) -> Sampler:
     #     # Returns a sampler that ensures each prompt is repeated across multiple processes. This guarantees that
@@ -666,14 +685,22 @@ class ReReTrainer(Trainer):
         device = self.accelerator.device
         prompts = [x["prompt"] for x in inputs]
 
-        if self.add_gt or self.test_during_training or self.dynamic_sampling:
-            histories = [self.prompt2history[x["prompt"]] for x in inputs]
-            targets = [self.history2target[x] for x in histories]
-            # print(f"targets: {targets}")
-            num_categories = len(set(targets)) 
-        # target_ids = self.processing_class(targets, return_tensors="pt", padding=True, padding_side="left")["input_ids"]
-        # target_ids = target_ids.to(device)
-        
+        # Reference-guided generation is training-only. Validation scores raw generations.
+        add_gt = self.add_gt and self.model.training
+        dynamic_sampling = self.dynamic_sampling and self.model.training
+        if add_gt or self.test_during_training or dynamic_sampling:
+            targets = [row.get("target", row.get("completion")) for row in inputs]
+            if any(not isinstance(target, str) or not target.strip() for target in targets):
+                raise ValueError("A reference target is required on every example for this generation mode")
+
+        if self.beam_search or add_gt or self.test_during_training or dynamic_sampling:
+            # These paths operate on whole repeated examples before cross-device gathering.
+            if len(inputs) % self.num_generations:
+                raise ValueError("Per-device batch size must be divisible by num_generations for grouped generation")
+            for start in range(0, len(inputs), self.num_generations):
+                if any(row != inputs[start] for row in inputs[start + 1:start + self.num_generations]):
+                    raise ValueError("Grouped generation requires contiguous repeats of one training example")
+
         prompts_text = [maybe_apply_chat_template(example, self.processing_class)["prompt"] for example in inputs]
         prompt_inputs = self.processing_class(
             prompts_text, return_tensors="pt", padding=True, padding_side="left", add_special_tokens=False
@@ -735,43 +762,28 @@ class ReReTrainer(Trainer):
         else:
             # Regular generation path
             with unwrap_model_for_generation(self.model, self.accelerator) as unwrapped_model:
-                topk = [3, 5, 10, 20]
-                ndcg = [0 , 0, 0, 0]
-                hr = [0, 0, 0, 0]
-
                 if self.test_during_training:
-                    dedup_prompt = []
-                    dedup_mask = []
-                    dedup_target = []
-
-                    for i in range(len(prompt_ids)):
-                        if i % self.num_generations == 0:
-                            dedup_prompt.append(prompt_ids[i])
-                            dedup_mask.append(prompt_mask[i])
-                            dedup_target.append(targets[i])
-                    
-                    dedup_prompt_ids = torch.stack(dedup_prompt).to(device)
-                    dedup_prompt_mask = torch.stack(dedup_mask).to(device)
-                    # print(f"dedup_prompt_ids: {dedup_prompt_ids.shape}")
-                
-                    # print(f"test_beam: {self.test_beam}")
+                    topk = [k for k in (3, 5, 10, 20) if k <= self.test_beam]
+                    ndcg = [0.0] * len(topk)
+                    hr = [0.0] * len(topk)
+                    dedup_prompt_ids = prompt_ids[::self.num_generations]
+                    dedup_prompt_mask = prompt_mask[::self.num_generations]
+                    dedup_target = targets[::self.num_generations]
                     with torch.no_grad():
                         test_completion_ids = unwrapped_model.generate(
                             dedup_prompt_ids, attention_mask=dedup_prompt_mask, generation_config=self.test_generation_config,
-                            logits_processor=self.test_lp_list,
+                            logits_processor=self.test_lp_list, do_sample=False,
                         )
                     
-                    # print(f"test_completion_ids: {test_completion_ids.shape}")
-                    if self.base_model.lower().find("llama")>-1:
-                        test_completions = self.processing_class.batch_decode(test_completion_ids, skip_special_tokens=True, clean_up_tokenization_spaces=False)
-                    else:
-                        test_completions = self.processing_class.batch_decode(test_completion_ids, skip_special_tokens=True)
-                    test_completions = [_.split("Response:\n")[-1] for _ in test_completions]
+                    test_completions = self.processing_class.batch_decode(
+                        test_completion_ids[:, prompt_ids.size(1):],
+                        skip_special_tokens=True, clean_up_tokenization_spaces=False,
+                    )
                     test_comp_lis = [test_completions[i:i+self.test_beam] for i in range(0, len(test_completions), self.test_beam)]
                     for i, comp_lis in enumerate(test_comp_lis):
                         target = dedup_target[i]
                         for j in range(len(comp_lis)):
-                            if comp_lis[j].strip("\n\"") == target.strip("\n\""):
+                            if comp_lis[j].strip(' "\n') == target.strip(' "\n'):
                                 for index, k in enumerate(topk):
                                     if j < k:
                                         hr[index] += 1
@@ -780,96 +792,41 @@ class ReReTrainer(Trainer):
                     hr = [elm/len(dedup_target) for elm in hr]
                     ndcg = [elm/len(dedup_target) for elm in ndcg]
 
-               
-
                 if self.beam_search:
-                    dedup_prompt = []
-                    dedup_mask = []
-                    for i in range(len(prompt_ids)):
-                        if i % self.num_generations == 0:
-                            dedup_prompt.append(prompt_ids[i])
-                            dedup_mask.append(prompt_mask[i])
-                    dedup_prompt_ids = torch.stack(dedup_prompt).to(device)
-                    dedup_prompt_mask = torch.stack(dedup_mask).to(device)
-                    # print(f"dedup_prompt_ids: {dedup_prompt_ids.shape}")
                     prompt_completion_ids = unwrapped_model.generate(
-                        dedup_prompt_ids, attention_mask=dedup_prompt_mask, generation_config=self.generation_config,
+                        prompt_ids[::self.num_generations], attention_mask=prompt_mask[::self.num_generations],
+                        generation_config=self.generation_config, logits_processor=self.logits_processor,
+                    )
+                elif dynamic_sampling:
+                    group_size = int(1.5 * self.num_generations)
+                    candidates = unwrapped_model.generate(
+                        prompt_ids[::self.num_generations].repeat_interleave(group_size, dim=0),
+                        attention_mask=prompt_mask[::self.num_generations].repeat_interleave(group_size, dim=0),
+                        generation_config=self.generation_config, logits_processor=self.logits_processor,
+                    )
+                    decoded = self.processing_class.batch_decode(
+                        candidates[:, prompt_ids.size(1):], skip_special_tokens=True,
+                        clean_up_tokenization_spaces=False,
+                    )
+                    selected = []
+                    for group, reference in enumerate(targets[::self.num_generations]):
+                        start = group * group_size
+                        indices = select_candidates(decoded[start:start + group_size], reference, self.num_generations)
+                        selected.extend(start + i for i in indices)
+                    # Keep the generated tokens, including EOS, without re-tokenizing.
+                    prompt_completion_ids = candidates[selected]
+                else:
+                    prompt_completion_ids = unwrapped_model.generate(
+                        prompt_ids, attention_mask=prompt_mask, generation_config=self.generation_config,
                         logits_processor=self.logits_processor,
                     )
-                    # print(f"prompt_ids: {prompt_ids.shape}")
-                    # print(f"prompt_completion_ids: {prompt_completion_ids.shape}")
-                else:
-                    if self.dynamic_sampling:
-                        lis1 = []
-                        lis2 = []
-                        extended_targets = []
-                        for i in range(0, len(prompt_ids), self.num_generations):
-                            lis1.extend([prompt_ids[i]]*int(1.5*self.num_generations))
-                            lis2.extend([prompt_mask[i]]*int(1.5*self.num_generations))
-                            extended_targets.extend([targets[i]]*int(1.5*self.num_generations))
-                        extended_prompt_ids = torch.stack(lis1).to(device)
-                        extended_prompt_mask = torch.stack(lis2).to(device)
-                        # print(f"extended_prompt_ids: {extended_prompt_ids.shape}")
-                        # print(f"extended_prompt_mask: {extended_prompt_mask.shape}")
-                        prompt_completion_ids = unwrapped_model.generate(
-                            extended_prompt_ids, attention_mask=extended_prompt_mask, generation_config=self.generation_config,
-                            logits_processor=self.logits_processor,
-                        )
-                        prompt_length = prompt_ids.size(1)
-                        extended_completion_ids = prompt_completion_ids[:, prompt_length:]
-                        if self.base_model.lower().find("llama")>-1:
-                            extended_completions_text = self.processing_class.batch_decode(extended_completion_ids, skip_special_tokens=True, clean_up_tokenization_spaces=False)
-                        else:
-                            extended_completions_text = self.processing_class.batch_decode(extended_completion_ids, skip_special_tokens=True)
-                        # print(f"extended_completions_text: {extended_completions_text}")
 
-                        def select_completion(completions, target):
-                            from collections import Counter
-                            selected = []
-                            completion_times = Counter(completions)
-                            completion_times = dict(sorted(completion_times.items(), key=lambda x: x[1], reverse=True))
-                            if target in completions:
-                                selected.extend([target]*min(completion_times[target], self.num_generations))
-                            if len(selected) == self.num_generations:
-                                return selected
-                            for item in completion_times:
-                                if item != target and completion_times[item] > 0:
-                                    selected.append(item)
-                                    completion_times[item] -= 1
-                                    if len(selected) == self.num_generations:
-                                        return selected
-                            while len(selected) < self.num_generations:
-                                for item in completion_times:
-                                    if item != target and completion_times[item] > 0:
-                                        selected.append(item)
-                                        completion_times[item] -= 1
-                                        if len(selected) == self.num_generations:
-                                            return selected
-                        selected_completion = []
-                        for i in range(0, len(extended_completions_text), int(self.num_generations*1.5)):
-                            selected_completion.extend(select_completion(extended_completions_text[i:i+int(self.num_generations*1.5)], extended_targets[i]))
-                        # print(f"selected_completion: {len(selected_completion)}")
-                        selected_completion_ids = self.processing_class(selected_completion, return_tensors="pt", padding=True, padding_side="right", \
-                            add_special_tokens=True)["input_ids"].to(device)
-                        # print(f"selected_completion_ids: {selected_completion_ids.shape}")
-                        prompt_completion_ids = torch.cat([prompt_ids, selected_completion_ids], dim=1)
-                        # print(f"dynSam_prompt_completion_ids: {prompt_completion_ids.shape}")
-                            
-                    else:
-                        prompt_completion_ids = unwrapped_model.generate(
-                            prompt_ids, attention_mask=prompt_mask, generation_config=self.generation_config,
-                            logits_processor=self.logits_processor,
-                        )
-
-            if self.add_gt:
-                repeat = len(prompts) // num_categories
+            if add_gt:
                 new_prompt_completions = []
-                flag = False
-                # rep_ind = [random.randint(i, i+repeat-1) for i in range(0, len(prompts), repeat)]
                 for i in range(len(prompts)):
-                    if (i+1)%repeat == 0:
+                    if (i + 1) % self.num_generations == 0:
                         target_ids = self.processing_class(targets[i], return_tensors="pt", padding=True, padding_side="left", \
-                            add_special_tokens=True)["input_ids"].squeeze()
+                            add_special_tokens=True)["input_ids"].squeeze(0)
                         # print(f"target_ids: {target_ids.shape}")
                         # print(f"prompt_ids: {prompt_ids[idx].shape}")
                         target_ids = target_ids.to(device)
@@ -955,11 +912,11 @@ class ReReTrainer(Trainer):
                 with torch.inference_mode():
                     rewards_per_func[:, i] = reward_func(**reward_inputs).logits[:, 0]  # Shape (B*G,)
             else:
-                # Repeat all input columns (but "prompt" and "completion") to match the number of generations
+                # RepeatRandomSampler already aligned each row with one generation.
                 keys = [key for key in inputs[0] if key not in ["prompt", "completion"]]
                 reward_kwargs = {key: [example[key] for example in inputs] for key in keys}
                 output_reward_func = reward_func(prompts=prompts, completions=completions, **reward_kwargs)
-                rewards_per_func[:, i] = torch.tensor(output_reward_func, dtype=torch.float32, device=device)
+                rewards_per_func[:, i] = torch.as_tensor(output_reward_func, dtype=torch.float32, device=device)
 
         # Gather the reward per function: this part is crucial, because the rewards are normalized per group and the
         # completions may be distributed across processes

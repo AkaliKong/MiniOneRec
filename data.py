@@ -1,3 +1,4 @@
+import ast
 import pandas as pd
 import torch
 from torch.utils.data import Dataset
@@ -352,46 +353,34 @@ class EvalD3Dataset(CSVBaseDataset):
 
 
 class SidDataset(CSVBaseDataset):
-    def __init__(self, train_file, max_len=2048, sample=-1, seed=0, category="", dedup=False):
+    def __init__(self, train_file, max_len=2048, sample=-1, seed=0, category="", dedup=False, legacy_lookups=True):
         super().__init__(train_file, sample, seed, max_len, category, dedup, tokenizer=None, test=False)
 
-        self.prompt2history = {}
-        self.history2target = {}
-        self.get_inputs()  
+        # Compatibility for raw dataset consumers. GRPO disables these lossy maps.
+        if legacy_lookups:
+            self.prompt2history = {}
+            self.history2target = {}
+        self.get_inputs()
 
     def get_history(self, row):
-        row['history_item_sid'] = eval(row['history_item_sid'])
-        L = len(row['history_item_sid']) 
-        history = ""
-        history_str = "::".join(row["history_item_sid"])
-        for i in range(L):
-            if i == 0:
-                history += row['history_item_sid'][i]
-            else:
-                history += ", " + row['history_item_sid'][i]      
+        history_sids = ast.literal_eval(row['history_item_sid'])
+        history = ", ".join(history_sids)
         target_item = str(row['item_sid'])
-        target_item_sid = row["item_sid"]
-        last_history_item_sid = row['history_item_sid'][-1] if row['history_item_sid'] else None
         return {"input": f"The user has interacted with items {history} in chronological order. Can you predict the next possible item that the user may expect?",
-                # Analyze user preferences and then predict the semantic ID of the next item.
                 "output": target_item + "\n",
-                "history_str": history_str,
-                "dedup": target_item_sid == last_history_item_sid}
-    
+                "history_str": "::".join(history_sids),
+                "dedup": bool(history_sids) and target_item == history_sids[-1]}
+
     def pre(self, idx):
         history = self.get_history(self.data.iloc[idx])
         target_item = history['output']
         history['output'] = ''
            
         prompt = self.generate_prompt(history)
-        self.prompt2history[prompt] = history["history_str"]
-        self.history2target[history["history_str"]] = target_item
-        
-        return {
-            "prompt": prompt,
-            "completion": target_item,
-
-        }
+        if hasattr(self, "prompt2history"):
+            self.prompt2history[prompt] = history["history_str"]
+            self.history2target[history["history_str"]] = target_item
+        return {"prompt": prompt, "completion": target_item}
 
 
 class SidSFTDataset(CSVBaseDataset):
@@ -609,23 +598,15 @@ class EvalSidDataset(CSVBaseDataset):
 """
 
     def get_history(self, row):
-        row['history_item_sid'] = eval(row['history_item_sid'])
-        L = len(row['history_item_sid']) 
-        history = ""
-        for i in range(L):
-            if i == 0:
-                history += row['history_item_sid'][i]
-            else:
-                history += ", " + row['history_item_sid'][i]      
-        target_item = str(row['item_sid'])
-        target_item_sid = row["item_sid"]
-        last_history_item_sid = row['history_item_sid'][-1] if row['history_item_sid'] else None
-        return {"input": # f"The user has interacted with items {history} in chronological order. Can you predict the next possible item that the user may expect?",
-                f"Can you predict the next possible item the user may expect, given the following chronological interaction history: {history}",
-                "output": target_item + '\n',
-                "dedup": target_item_sid == last_history_item_sid}
-    
-    
+        history_sids = ast.literal_eval(row["history_item_sid"])
+        history = ", ".join(history_sids)
+        target_item = str(row["item_sid"])
+        return {
+            "input": f"Can you predict the next possible item the user may expect, given the following chronological interaction history: {history}",
+            "output": target_item + "\n",
+            "dedup": bool(history_sids) and target_item == history_sids[-1],
+        }
+
     def pre(self, idx):
         instruction =  f"""Below is an instruction that describes a task, paired with an input that provides further context. Write a response that appropriately completes the request. 
 
@@ -787,7 +768,7 @@ Answer the question about item identification.
 
 
 class RLTitle2SidDataset(JSONBaseDataset):
-    def __init__(self, item_file, index_file, sample=-1, seed=0, category="", dedup=False):
+    def __init__(self, item_file, index_file, sample=-1, seed=0, category="", dedup=False, legacy_lookups=True):
         """
         RL-specific dataset for title2sid and description2sid tasks.
         Returns prompt-completion pairs for RL training.
@@ -804,58 +785,42 @@ class RLTitle2SidDataset(JSONBaseDataset):
         super().__init__(item_file, index_file, tokenizer=None, max_len=1024, test=False, category=category, dedup=dedup, seed=seed)
 
         
-        self.prompt2history = {}
-        self.history2target = {}
-        
-        # Build sid2title and sid2description mappings
-        self.sid2title = {}
-        self.title2sid = {}
-        self.sid2description = {}
-        self.description2sid = {}
-        
+        # Keep distinct labels for repeated text. Only exact text/SID pairs are duplicates.
+        pairs = {"title2sid": {}, "description2sid": {}}
         for item_id, sids in self.indices.items():
-            if item_id in self.item_feat:
-                title = self.item_feat[item_id]['title']
-                description = self.item_feat[item_id]['description']
-                
-                # Handle description format
-                if isinstance(description, str) and description.startswith("['") and description.endswith("']"):
-                    try:
-                        desc_list = eval(description)
-                        description = desc_list[0] if desc_list else description
-                    except:
-                        pass
-                
-                # Concatenate all semantic IDs as the key
-                if sids:
-                    combined_sid = ''.join(sids)
-                    self.sid2title[combined_sid] = title
-                    self.title2sid[title] = combined_sid
-                    self.sid2description[combined_sid] = description
-                    self.description2sid[description] = combined_sid
-        
-        # Create data samples
-        self.data = []
-        
-        # Create title2sid samples  
-        for title, sid in self.title2sid.items():
-            self.data.append({
-                'task': 'title2sid',
-                'input': title,
-                'output': sid
-            })
-        
-        # Create description2sid samples
-        for description, sid in self.description2sid.items():
-            self.data.append({
-                'task': 'description2sid',
-                'input': description,
-                'output': sid
-            })
-        
+            if item_id not in self.item_feat or not sids:
+                continue
+            combined_sid = ''.join(sids)
+            item = self.item_feat[item_id]
+            description = item['description']
+            if isinstance(description, str) and description.startswith("[") and description.endswith("]"):
+                try:
+                    description = ast.literal_eval(description)
+                except (ValueError, SyntaxError):
+                    pass  # The original description can be plain text in brackets.
+            if isinstance(description, list):
+                description = description[0] if description else ""
+            for task, text in (("title2sid", item['title']), ("description2sid", description)):
+                if isinstance(text, str) and text.strip():
+                    pairs[task][text, combined_sid] = None
+
+        # Retain the single-value lookup API for metadata consumers only.
+        self.title2sid = {text: sid for text, sid in pairs["title2sid"]}
+        self.description2sid = {text: sid for text, sid in pairs["description2sid"]}
+        self.sid2title = {sid: text for text, sid in pairs["title2sid"]}
+        self.sid2description = {sid: text for text, sid in pairs["description2sid"]}
+
+        self.data = [
+            {"task": task, "input": text, "output": sid}
+            for task, examples in pairs.items() for text, sid in examples
+        ]
         if sample > 0 and sample < len(self.data):
             self.data = random.sample(self.data, sample)
         
+        # Compatibility for raw dataset consumers. GRPO disables these lossy maps.
+        if legacy_lookups:
+            self.prompt2history = {}
+            self.history2target = {}
         self.get_inputs()
 
     
@@ -877,18 +842,14 @@ class RLTitle2SidDataset(JSONBaseDataset):
         prompt = self.generate_prompt(data_point)
         target_item = data_point['output'] + "\n"
         
-        self.prompt2history[prompt] = data_point['input']
-        self.history2target[data_point['input']] = target_item
-        
-        return {
-            "prompt": prompt,
-            "completion": target_item,
- 
-        }
+        if hasattr(self, "prompt2history"):
+            self.prompt2history[prompt] = data_point['input']
+            self.history2target[data_point['input']] = target_item
+        return {"prompt": prompt, "completion": target_item}
 
 
 class RLSeqTitle2SidDataset(CSVBaseDataset):
-    def __init__(self, train_file, sample=-1, seed=0, category="", dedup=False):
+    def __init__(self, train_file, sample=-1, seed=0, category="", dedup=False, legacy_lookups=True):
         """
         RL-specific dataset for sequential recommendation using title sequences.
         Uses user interaction history with item titles to recommend next item's semantic ID.
@@ -902,9 +863,10 @@ class RLSeqTitle2SidDataset(CSVBaseDataset):
         """
         super().__init__(train_file, sample, seed, max_len=1024, category=category, dedup=dedup, tokenizer=None, test=False)
 
-        self.prompt2history = {}
-        self.history2target = {}
-        
+        # Compatibility for raw dataset consumers. GRPO disables these lossy maps.
+        if legacy_lookups:
+            self.prompt2history = {}
+            self.history2target = {}
         self.get_inputs()
     
     def generate_prompt(self, inter_titles):
@@ -912,7 +874,7 @@ class RLSeqTitle2SidDataset(CSVBaseDataset):
     
     def get_history(self, row):
         # Parse history_item_title field
-        history_item_title = eval(row['history_item_title'])
+        history_item_title = ast.literal_eval(row['history_item_title'])
         
         # Format title sequence for prompt
         inter_titles = ", ".join([f'"{title}"' for title in history_item_title])
@@ -923,7 +885,7 @@ class RLSeqTitle2SidDataset(CSVBaseDataset):
         is_duplicate = False
         if self.dedup and 'history_item_id' in row:
             try:
-                history_item_id = eval(row['history_item_id'])
+                history_item_id = ast.literal_eval(row['history_item_id'])
                 target_item_id = row.get('item_id', None)
                 last_history_item_id = history_item_id[-1] if history_item_id else None
                 is_duplicate = target_item_id == last_history_item_id
@@ -956,14 +918,10 @@ class RLSeqTitle2SidDataset(CSVBaseDataset):
         
         formatted_prompt = self.generate_formatted_prompt(prompt, "")
         
-        self.prompt2history[formatted_prompt] = history_data['history_str']
-        self.history2target[history_data['history_str']] = target
-        
-        return {
-            "prompt": formatted_prompt,
-            "completion": target,
-
-        }
+        if hasattr(self, "prompt2history"):
+            self.prompt2history[formatted_prompt] = history_data['history_str']
+            self.history2target[history_data['history_str']] = target
+        return {"prompt": formatted_prompt, "completion": target}
 
 
 class RLSid2TitleDataset(JSONBaseDataset):

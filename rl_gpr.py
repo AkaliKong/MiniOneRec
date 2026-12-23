@@ -1,21 +1,13 @@
 import npu_support
-from datasets import Dataset
-from trl import GRPOConfig, GRPOTrainer
+from trl import GRPOConfig
 import random
 import numpy as np
 import torch
-from data import D3Dataset, SidDataset, RLTitle2SidDataset, RLSeqTitle2SidDataset, RLSid2TitleDataset, RLSidhis2TitleDataset
-from torch.utils.data import ConcatDataset
-from transformers import AutoModelForCausalLM, AutoTokenizer
+from rl_utils import build_rl_datasets, build_rewards
+from transformers import AutoTokenizer
 import os
 from minionerec_trainer import ReReTrainer
-from sasrec import SASRec
 from fire import Fire
-import pickle
-import math
-import json
-from sklearn.metrics import ndcg_score
-import re
 
 os.environ['WANDB_MODE'] = 'disabled'
 
@@ -75,232 +67,21 @@ def train(
     
     category_dict = {"Industrial_and_Scientific": "industrial and scientific items", "Office_Products": "office products", "Toys_and_Games": "toys and games", "Sports": "sports and outdoors", "Books": "books"}
     print(category)
-    
-    
-    with open(info_file, 'r') as f:
-        info = f.readlines()
-        # Extract semantic_id (first column) from the format: semantic_id \t item_title \t item_id
-        item_name = [_.split('\t')[0].strip() for _ in info]
-        item2id = {name: i for i, name in enumerate(item_name)}
-
-    # Parse semantic IDs for HEPO
-    def parse_sid(sid):
-        return re.findall(r'\[.*?\]', sid)
-
-    item2id_parts = {}
-    for name in item_name:
-        parts = parse_sid(name)
-        item2id_parts[name] = tuple(parts)
-
-    def hepo_reward(prompts, completions):
-        history = [prompt2history.get(prompt, "") for prompt in prompts]
-        targets_full_sid = [history2target.get(elm, "") for elm in history]
-    
-        rewards = []
-        for i, comp_full_sid in enumerate(completions):
-            comp_full_sid = comp_full_sid.strip(" \n\"")
-            target_full_sid = targets_full_sid[i].strip(" \n\"")
-    
-            if target_full_sid not in item2id_parts:
-                rewards.append(0.0)
-                continue
-    
-            target_parts = item2id_parts[target_full_sid]
-            comp_parts = parse_sid(comp_full_sid)
-            
-            reward = 0.0
-            
-            # Hierarchical Reward
-            if len(comp_parts) > 0 and len(target_parts) > 0 and comp_parts[0] == target_parts[0]:
-                reward = 0.2
-                if len(comp_parts) > 1 and len(target_parts) > 1 and comp_parts[1] == target_parts[1]:
-                    reward = 0.5
-                    if len(comp_parts) > 2 and len(target_parts) > 2 and comp_parts[2] == target_parts[2]:
-                        reward = 1.0
-            
-            rewards.append(reward)
-        return rewards
 
     sample = -1
-    train_datasets = []
-    # train_data = D3Dataset(train_file, category=category_dict[category], sample=sample)
-    # train_datasets.append(train_data)
-    train_data1 = SidDataset(train_file, category=category_dict[category], sample=sample)
-    train_datasets.append(train_data1)
-    train_data2 = RLTitle2SidDataset(item_file=item_meta_path, index_file=sid_index_path, category=category_dict[category], sample=sample)
-    train_datasets.append(train_data2)
-    train_data3 = RLSeqTitle2SidDataset(train_file, category=category_dict[category], sample=10000)
-    train_datasets.append(train_data3)
-    # train_data4 = RLSid2TitleDataset(item_file=item_meta_path, index_file=sid_index_path, category=category_dict[category], sample=sample)
-    # train_datasets.append(train_data4)
-    # train_data5 = RLSidhis2TitleDataset(train_file, item_file=item_meta_path, index_file=sid_index_path, category=category_dict[category], sample=sample)
-    # train_datasets.append(train_data5)
-    # train_data6 = RLTitle2Sid_1LayerDataset(item_file=item_meta_path, index_file=sid_index_path, category=category_dict[category], sample=sample)
-    # train_datasets.append(train_data6)
-    # train_data7 = RLTitle2Sid_2LayerDataset(item_file=item_meta_path, index_file=sid_index_path, category=category_dict[category], sample=sample)
-    # train_datasets.append(train_data7)
-    train_data = ConcatDataset(train_datasets)
-    # eval_data = D3Dataset(eval_file, category=category_dict[category], sample=sample)
-    eval_data = SidDataset(eval_file, category=category_dict[category], sample=sample)
-
-    train_dataset = Dataset.from_dict({k : [elm[k] for elm in train_data] for k in train_data[0].keys()})
-    train_dataset = train_dataset.shuffle(seed=seed) 
+    train_dataset, eval_dataset = build_rl_datasets(
+        train_file, eval_file, item_meta_path, sid_index_path,
+        category_dict[category], sample, seed, reward_type,
+    )
     if sample_train and "sft" in model_path:
         train_dataset = train_dataset.select(range(int(0.2 * len(train_dataset)), len(train_dataset)))
-    eval_dataset = Dataset.from_dict({k : [elm[k] for elm in eval_data] for k in eval_data[0].keys()})
-    eval_dataset = eval_dataset.shuffle(seed=seed)
-    
-
-    # prompt2history = {**train_data.prompt2history, **eval_data.prompt2history}
-    # history2target = {**train_data.history2target, **eval_data.history2target}
-
-    prompt2history = {}
-    history2target = {}
-    
-    # Collect prompt2history and history2target from all train datasets
-    for dataset in train_datasets:
-        if hasattr(dataset, 'prompt2history'):
-            prompt2history.update(dataset.prompt2history)
-        if hasattr(dataset, 'history2target'):
-            history2target.update(dataset.history2target)
-    
-    # Add eval_data mappings
-    if hasattr(eval_data, 'prompt2history'):
-        prompt2history.update(eval_data.prompt2history)
-    if hasattr(eval_data, 'history2target'):
-        history2target.update(eval_data.history2target)
 
     print("train_dataset: ", train_dataset)
     print("eval_dataset: ", eval_dataset)
 
-    llm_model = AutoModelForCausalLM.from_pretrained(model_path, torch_dtype=torch.bfloat16, device_map="auto")
-    device = llm_model.device
     tokenizer = AutoTokenizer.from_pretrained(model_path)
-    
-    len_seq = 10
-    item_num = len(item_name)
-    print(f"item_num: {item_num}")
+    reward_fun = build_rewards(reward_type, num_generations, info_file, ada_path, cf_path, gpr=True)
 
-    if reward_type == "sasrec":
-        model = SASRec(32, item_num, len_seq, 0.3, device)
-        model.to(device)
-        model.load_state_dict(torch.load(cf_path))
-        model.eval()
-    if reward_type == "semantic":
-        with open(ada_path, "rb") as f:
-            item_ada_embd = pickle.load(f)
-        item_ada_embd = torch.tensor(item_ada_embd).to(llm_model.device)
-
-    print("Load item_ada_embd successfully.")
-
-    ndcg_rewards = [-1.0/math.log2(i+2) for i in range(num_generations)]
-    ndcg_rewards = [-elm/sum(ndcg_rewards) for elm in ndcg_rewards]
-
-
-    def ndcg_rule_reward(prompts, completions):
-        history = [prompt2history[prompt] for prompt in prompts]
-        targets = [history2target[elm] for elm in history]
-        repeat = num_generations
-        rewards = []
-        flag = False
-        lis = []
-
-        for i, completion in enumerate(completions):
-
-            if completion.strip("\n\"") == targets[i].strip("\n\""):
-                flag = True
-                lis.append(0.0)
-            else:
-                lis.append(ndcg_rewards[i%num_generations])
-            
-            if (i+1)%num_generations == 0:
-                if flag:
-                    rewards.extend(lis)
-                else:
-                    rewards.extend([0.0] * repeat)
-                flag = False
-                lis = []
-        
-        return rewards
-
-    def rule_reward(prompts, completions):
-        history = [prompt2history[prompt] for prompt in prompts]
-        targets = [history2target[elm] for elm in history]
-        rewards = []
-
-        for i, completion in enumerate(completions):
-
-            if completion.strip("\n\" ") == targets[i].strip("\n\" "):
-                rewards.append(1.0)
-            else:
-                rewards.append(0.0)
-        return rewards
-
-    def semantic_reward(prompts, completions):
-        history = [prompt2history[prompt] for prompt in prompts]
-        targets = [history2target[elm] for elm in history]
-        target_ids = [item2id[elm.strip("\"\n")] for elm in targets]
-        completions = [elm.strip("\"\n") for elm in completions]
-        for i, completion in enumerate(completions):
-            if completion not in item2id:
-                print("==============================")
-                print(prompts[i])
-                print(f"Invalid item: {completion}")
-                print("==============================")
-        completion_ids = [item2id[elm] for elm in completions]
-        rewards =  torch.cosine_similarity(item_ada_embd[target_ids], item_ada_embd[completion_ids], dim=-1)
-        print(rewards)
-        return rewards
-
-    def cf_reward(prompts, completions):
-        history = [prompt2history[prompt] for prompt in prompts]
-        history_list = [elm.split("::") for elm in history]
-        pred_ids = []
-        for i, elm in enumerate(completions):
-            elm = elm.strip("\n\"")
-            if elm not in item_name:
-                # print("========Invalid Item========")
-                # print(f"Invalid item: {elm}")
-                # print(f"Prompt: {prompts[i]}")
-                # print("============================")
-                pred_ids.append(random.randint(0, item_num-1))
-            else:
-                pred_ids.append(item2id[elm])
-        
-        len_lis = []
-        history_ids = []
-        for his in history_list:
-            # Filter out items not in item2id mapping
-            his = [item2id[elm] for elm in his if elm in item2id]
-            # If all items filtered out, use a default item
-            if len(his) == 0:
-                his = [item_num]  # padding item
-            len_lis.append(len(his))
-            if len(his) < len_seq: 
-                his = his + [item_num] * (len_seq - len(his))
-            history_ids.append(his[:len_seq])  # truncate if too long
-        
-        seq = torch.LongTensor(history_ids).to(device)
-        pred = torch.LongTensor(pred_ids).to(device)    
-        
-        with torch.no_grad():
-            predictions = model.forward_eval(seq, torch.tensor(np.array(len_lis)).to(device))
-            scores = torch.gather(predictions, 1,  pred.view(-1, 1)).view(-1)
-        return scores
-    
-
-
-    if reward_type == "rule":
-        reward_fun = rule_reward
-    elif reward_type == "ranking":
-        reward_fun = [rule_reward, ndcg_rule_reward]
-    elif reward_type == "ranking_only":
-        reward_fun = ndcg_rule_reward
-    elif reward_type == "semantic":
-        reward_fun = semantic_reward
-    elif reward_type == "sasrec":
-        reward_fun = [cf_reward, hepo_reward] # Combine rewards
-    
     os.environ['WANDB_PROJECT'] = wandb_project
     os.environ["WANDB_MODE"] = "offline"
 
@@ -340,8 +121,6 @@ def train(
         test_during_training=test_during_training,
         test_beam=test_beam,
         info_file=info_file,
-        prompt2history=prompt2history,
-        history2target=history2target,
         reward_funcs=reward_fun,
         train_dataset=train_dataset,
         eval_dataset=eval_dataset,

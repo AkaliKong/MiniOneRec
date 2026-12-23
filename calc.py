@@ -1,84 +1,113 @@
-# from transformers import GenerationConfig, LlamaForCausalLM, LlamaTokenizer
-# import transformers
-# import torch
-import os
-import fire
-import math
+"""Compute SID ranking metrics and report matches with ambiguous item identity."""
+
 import json
-import pandas as pd
+import math
+from collections import defaultdict
+from pathlib import Path
+
 import numpy as np
-    
-from tqdm import tqdm
-def gao(path, item_path):
-    if type(path) != list:
-        path = [path]
-    if item_path.endswith(".txt"):
-        item_path = item_path[:-4]
-    CC=0
-        
-    
-    f = open(f"{item_path}.txt", 'r')
-    items = f.readlines()
-    # item_names = [ _[:-len(_.split('\t')[-1])].strip() for _ in items]
-    item_names= [_.split('\t')[0].strip() for _ in items]
-    item_ids = [_ for _ in range(len(item_names))]
-    item_dict = dict()
-    for i in range(len(item_names)):
-        if item_names[i] not in item_dict:
-            item_dict[item_names[i]] = [item_ids[i]]
-        else:   
-            item_dict[item_names[i]].append(item_ids[i])
-    
-    
 
-    result_dict = dict()
-    topk_list = [1, 3, 5, 10, 20, 50]
-    n_beam = -1
-    for p in path:
-        result_dict[p] = {
-            "NDCG": [],
-            "HR": [],
-        }
-        f = open(p, 'r')
-        import json
-        test_data = json.load(f)
-        f.close()
-        
-        text = [ [_.strip("\"\n").strip() for _ in sample["predict"]] for sample in test_data]
-        
-        for index, sample in tqdm(enumerate(text)):
-            if n_beam == -1:
-                n_beam = len(sample)
-                valid_topk = [k for k in topk_list if k <= n_beam]
-                ALLNDCG = np.zeros(len(valid_topk))
-                ALLHR = np.zeros(len(valid_topk))
-            if type(test_data[index]['output']) == list:
-                target_item = test_data[index]['output'][0].strip("\"").strip(" ")
-            else:
-                target_item = test_data[index]['output'].strip(" \n\"")
-            minID = 1000000
-            for i in range(len(sample)):
-                
-                if sample[i] not in item_dict:
-                    CC += 1
-                    print(sample[i])
-                    print(target_item)
-                if sample[i] == target_item:
-                    minID = i
-                    break
-            
-            for index, topk in enumerate(topk_list):
-                if topk > n_beam:
-                    continue
-                if minID < topk:
-                    ALLNDCG[index] = ALLNDCG[index] + (1 / math.log(minID + 2))
-                    ALLHR[index] = ALLHR[index] + 1
-        print(n_beam)
-        valid_topk = [k for k in topk_list if k <= n_beam]
-        print(valid_topk)
-        print(f"NDCG:\t{ALLNDCG / len(text) / (1.0 / math.log(2))}")
-        print(f"HR\t{ALLHR / len(text)}")
-        print(CC)
 
-if __name__=='__main__':
+TOP_K = (1, 3, 5, 10, 20, 50)
+
+
+def read_catalog(item_path):
+    """Map each full SID to its distinct item IDs, including any collision suffix."""
+    path = Path(item_path)
+    if path.suffix != ".txt":
+        path = Path(f"{path}.txt")
+    catalog = defaultdict(set)
+    with path.open(encoding="utf-8") as stream:
+        for line_no, line in enumerate(stream, 1):
+            fields = line.rstrip("\r\n").split("\t")
+            sid = fields[0].strip()
+            # Legacy info files without item IDs use one row per item.
+            item_id = fields[-1].strip() if len(fields) >= 3 else line_no
+            if not sid or not item_id:
+                raise ValueError(f"Missing SID or item ID in {path} at line {line_no}")
+            catalog[sid].add(item_id)
+    if not catalog:
+        raise ValueError(f"Empty catalog {path}")
+    return dict(catalog)
+
+
+def evaluate_predictions(samples, catalog):
+    """Score first matches at their original ranks, keeping all rows in both denominators."""
+    if not isinstance(samples, list) or not samples:
+        raise ValueError("Expected a non-empty JSON list of predictions")
+    beams = samples[0]["predict"]
+    if not isinstance(beams, list) or not beams:
+        raise ValueError("Expected at least one prediction per row")
+    topk = np.array([k for k in TOP_K if k <= len(beams)])
+    hits = np.zeros(len(topk), dtype=int)
+    ndcg = np.zeros(len(topk))
+    ambiguous_hits = np.zeros(len(topk), dtype=int)
+    ambiguous_ndcg = np.zeros(len(topk))
+    ambiguous_targets = invalid = 0
+
+    for row, sample in enumerate(samples, 1):
+        target = sample["output"]
+        if isinstance(target, list) and len(target) == 1:
+            target = target[0]
+        if not isinstance(target, str) or target.strip(' "\r\n') not in catalog:
+            raise ValueError(f"Expected one catalog target SID at row {row}")
+        target = target.strip(' "\r\n')
+        ambiguous = len(catalog[target]) > 1
+        ambiguous_targets += int(ambiguous)
+
+        predictions = sample["predict"]
+        if not isinstance(predictions, list) or len(predictions) != len(beams):
+            raise ValueError(f"Inconsistent beam count at row {row}")
+        predictions = [sid.strip(' "\r\n') for sid in predictions]
+        invalid += sum(sid not in catalog for sid in predictions)
+        if target not in predictions:
+            continue
+        rank = predictions.index(target) + 1
+        hit = rank <= topk
+        gain = hit / math.log2(rank + 1)
+        hits += hit
+        ndcg += gain
+        if ambiguous:
+            ambiguous_hits += hit
+            ambiguous_ndcg += gain
+
+    count = len(samples)
+    return {
+        "num_beams": len(beams),
+        "topk": topk.tolist(),
+        "samples": count,
+        "HR": hits / count,
+        "NDCG": ndcg / count,
+        "ambiguous_targets": ambiguous_targets,
+        "ambiguous_hits": ambiguous_hits,
+        "unambiguous_HR": (hits - ambiguous_hits) / count,
+        "unambiguous_NDCG": (ndcg - ambiguous_ndcg) / count,
+        "CC": invalid,
+    }
+
+
+def gao(path, item_path, require_unique=False):
+    catalog = read_catalog(item_path)
+    collisions = sum(len(items) > 1 for items in catalog.values())
+    if collisions and require_unique:
+        raise ValueError(f"{collisions} SIDs identify multiple items. Use a collision-free catalog.")
+    for filename in path if isinstance(path, (tuple, list)) else [path]:
+        with open(filename, encoding="utf-8") as stream:
+            result = evaluate_predictions(json.load(stream), catalog)
+        print(f"Results for {filename} (SID matching)")
+        print(result["num_beams"])
+        print(result["topk"])
+        print(f"NDCG:\t{result['NDCG']}")
+        print(f"HR\t{result['HR']}")
+        print(f"CC (invalid predictions across all beams)\t{result['CC']}")
+        print(f"Catalog SIDs shared by multiple items\t{collisions}")
+        print(f"Ambiguous targets\t{result['ambiguous_targets']}/{result['samples']}")
+        print(f"Ambiguous hits@K\t{result['ambiguous_hits']}")
+        print(f"Unambiguous NDCG (all rows)\t{result['unambiguous_NDCG']}")
+        print(f"Unambiguous HR (all rows)\t{result['unambiguous_HR']}")
+
+
+if __name__ == "__main__":
+    import fire
+
     fire.Fire(gao)

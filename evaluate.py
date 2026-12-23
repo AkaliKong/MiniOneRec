@@ -4,13 +4,11 @@ import pandas as pd
 import fire
 import torch
 import json
-import os
 from transformers import GenerationConfig,  AutoTokenizer, BitsAndBytesConfig, AutoModelForCausalLM, LogitsProcessorList, TemperatureLogitsWarper
 from data import  EvalD3Dataset, EvalSidDataset
 from LogitProcessor import ConstrainedLogitsProcessor
 from accelerate import Accelerator
 import random
-import bitsandbytes as bnb
 
 
 
@@ -52,7 +50,6 @@ def main(
 ):
     random.seed(seed)
     set_seed(seed)
-    os.environ["CUDA_VISIBLE_DEVICES"] = "0"
     category_dict = {"Industrial_and_Scientific": "industrial and scientific items", "Office_Products": "office products", "Toys_and_Games": "toys and games", "Sports": "sports and outdoors", "Books": "books"}
     category = category_dict[category]
     print(category)
@@ -236,6 +233,8 @@ def main(
         
         outputs = outputs + output
        
+    if len(outputs) != len(test_data):
+        raise ValueError(f"Expected {len(test_data)} prediction rows, got {len(outputs)}")
     for i, test in enumerate(test_data):
         test["predict"] = outputs[i]
   
