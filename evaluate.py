@@ -1,12 +1,13 @@
 import npu_support
 
+import numpy as np
 import pandas as pd
 import fire
 import torch
 import json
 from transformers import GenerationConfig,  AutoTokenizer, BitsAndBytesConfig, AutoModelForCausalLM, LogitsProcessorList, TemperatureLogitsWarper
 from data import  EvalD3Dataset, EvalSidDataset
-from LogitProcessor import ConstrainedLogitsProcessor
+from LogitProcessor import ConstrainedLogitsProcessor, SidPrefixConstraint
 from accelerate import Accelerator
 import random
 
@@ -16,13 +17,7 @@ if torch.cuda.is_available():
     device = "cuda"
 else:
     device = "cpu"
-P = 998244353
-MOD = int(1e9 + 9)
-import numpy as np
 
-def get_hash(x):
-    x = [str(_) for _ in x]
-    return '-'.join(x)
 
 def set_seed(seed):
     random.seed(seed)
@@ -56,81 +51,9 @@ def main(
 
     model = AutoModelForCausalLM.from_pretrained(base_model, torch_dtype=torch.bfloat16, device_map="auto")
     model.eval()
-    with open(info_file, 'r') as f:
-        info = f.readlines()
-        # Parse new format: semantic_id \t item_title \t item_id
-        semantic_ids = [line.split('\t')[0].strip() + "\n" for line in info]
-        item_titles = [line.split('\t')[1].strip() + "\n" for line in info if len(line.split('\t')) >= 2]
-        
-        # Format for tokenization
-        info_semantic = [f'''### Response:\n{_}''' for _ in semantic_ids]
-        info_titles = [f'''### Response:\n{_}''' for _ in item_titles]
-
-
     tokenizer = AutoTokenizer.from_pretrained(base_model)
-    
-    # Create prefixID for semantic IDs (existing functionality)
-    if base_model.lower().find("llama") > -1:
-        prefixID = [tokenizer(_).input_ids[1:] for _ in info_semantic]
-        prefixTitleID = [tokenizer(_).input_ids[1:] for _ in info_titles]
-    else:
-        prefixID = [tokenizer(_).input_ids for _ in info_semantic]
-        prefixTitleID = [tokenizer(_).input_ids for _ in info_titles]
-    if base_model.lower().find("gpt2") > -1:
-        prefix_index = 4
-    else:
-        prefix_index = 3
-    
-    # Build hash_dict for semantic IDs (existing functionality)
-    hash_dict = dict()
-    # print(f"eos token: {tokenizer.eos_token_id}")
-    for index, ID in enumerate(prefixID):
-        ID.append(tokenizer.eos_token_id)
-        for i in range(prefix_index, len(ID)):
-            if i == prefix_index:
-                hash_number = get_hash(ID[:i])
-            else:
-                hash_number = get_hash(ID[prefix_index:i])
-            if hash_number not in hash_dict:
-                hash_dict[hash_number] = set()
-            hash_dict[hash_number].add(ID[i])
-        hash_number = get_hash(ID[prefix_index:])
-
-    # Build hash_dict_title for item titles (new functionality)
-    hash_dict_title = dict()
-    for index, ID in enumerate(prefixTitleID):
-        ID.append(tokenizer.eos_token_id)
-        for i in range(prefix_index, len(ID)):
-            if i == prefix_index:
-                hash_number = get_hash(ID[:i])
-            else:
-                hash_number = get_hash(ID[prefix_index:i])
-            if hash_number not in hash_dict_title:
-                hash_dict_title[hash_number] = set()
-            hash_dict_title[hash_number].add(ID[i])
-        hash_number = get_hash(ID[prefix_index:])
-
-    # Convert sets to lists for both dictionaries
-    for key in hash_dict.keys():
-        hash_dict[key] = list(hash_dict[key])
-    for key in hash_dict_title.keys():
-        hash_dict_title[key] = list(hash_dict_title[key])
-
-    # Define prefix constraint functions
-    def prefix_allowed_tokens_fn_semantic(batch_id, input_ids):
-        hash_number = get_hash(input_ids)
-        if hash_number in hash_dict:
-            return hash_dict[hash_number]
-        return []
-        
-    def prefix_allowed_tokens_fn_title(batch_id, input_ids):
-        hash_number = get_hash(input_ids)
-        if hash_number in hash_dict_title:
-            return hash_dict_title[hash_number]
-        return []
-
-    # Default to semantic constraints (backward compatibility)
-    prefix_allowed_tokens_fn = prefix_allowed_tokens_fn_semantic
+    with open(info_file, "r") as f:
+        prefix_allowed_tokens_fn = SidPrefixConstraint(tokenizer, f)
     # prefix_allowed_tokens_fn = prefix_allowed_tokens_fn_title
     
     tokenizer.pad_token = tokenizer.eos_token
@@ -182,7 +105,6 @@ def main(
             clp = ConstrainedLogitsProcessor(
                 prefix_allowed_tokens_fn=prefix_allowed_tokens_fn,
                 num_beams=num_beams,
-                base_model=base_model,
                 eos_token_id=model.config.eos_token_id
             )
             logits_processor = LogitsProcessorList([clp])
