@@ -44,7 +44,8 @@ class ConstrainedLogitsProcessor(LogitsProcessor):
     @add_start_docstrings(LOGITS_PROCESSOR_INPUTS_DOCSTRING)
     def __call__(self, input_ids: torch.LongTensor, scores: torch.FloatTensor) -> torch.FloatTensor:
         scores = torch.nn.functional.log_softmax(scores, dim=-1)
-        mask = torch.full_like(scores, float('-inf'))
+        rows = []
+        tokens = []
             
         for batch_id, beam_sent in enumerate(input_ids.view(-1, self._num_beams, input_ids.shape[-1])):
             for beam_id, sent in enumerate(beam_sent):
@@ -62,12 +63,18 @@ class ConstrainedLogitsProcessor(LogitsProcessor):
                     )
                     # Force EOS token to end invalid sequence
                     if self.eos_token_id is not None:
-                        mask[batch_id * self._num_beams + beam_id, self.eos_token_id] = 0
-                    continue 
-                
-                mask[batch_id * self._num_beams + beam_id, prefix_allowed_tokens] = 0
+                        prefix_allowed_tokens = [self.eos_token_id]
+
+                rows.extend([batch_id * self._num_beams + beam_id] * len(prefix_allowed_tokens))
+                tokens.extend(prefix_allowed_tokens)
 
         self.count += 1
 
-        scores = scores + mask
-        return scores
+        # Preserve full-vocabulary log probabilities for comparisons across beams.
+        # Only copy legal transitions, avoiding a dense scores + mask allocation.
+        constrained = torch.full_like(scores, float("-inf"))
+        if tokens:
+            indices = torch.tensor([rows, tokens], dtype=torch.long, device=scores.device)
+            row, token = indices.unbind()
+            constrained[row, token] = scores[row, token]
+        return constrained
