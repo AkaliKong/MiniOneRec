@@ -55,15 +55,21 @@ def unpack_rq_codes(codes, nbits, num_levels):
     Returns:
     (N, num_levels) int32 array containing the unpacked indices
     """
-    N = codes.shape[0]
-    # FAISS uses Little Endian packing
-    packed_ints = np.zeros(N, dtype=np.int64)
-    for i in range(codes.shape[1]):
-        packed_ints |= codes[:, i].astype(np.int64) << (8 * i)
-    unpacked_codes = np.zeros((N, num_levels), dtype=np.int32)
-    mask = (1 << nbits) - 1  # e.g., mask for 9 bits is 511 (0x1FF)
-    for i in range(num_levels):
-        unpacked_codes[:, i] = (packed_ints >> (i * nbits)) & mask
+    codes = codes.reshape(-1, (num_levels * nbits + 7) // 8)
+    if nbits == 8:
+        return codes.astype(np.int32)
+
+    # Read only the little-endian bytes spanning one level. The full
+    # semantic ID need not fit in a machine word.
+    unpacked_codes = np.empty((len(codes), num_levels), dtype=np.int32)
+    mask = (1 << nbits) - 1
+    for level in range(num_levels):
+        start, offset = divmod(level * nbits, 8)
+        width = (offset + nbits + 7) // 8
+        value = codes[:, start].astype(np.int64)
+        for j in range(1, width):
+            value |= codes[:, start + j].astype(np.int64) << (8 * j)
+        unpacked_codes[:, level] = (value >> offset) & mask
     return unpacked_codes
 
 def encode_with_rq(rq, data, codebook_size, verbose=True):
@@ -72,14 +78,7 @@ def encode_with_rq(rq, data, codebook_size, verbose=True):
     if verbose:
         print(f"Encoding {data.shape[0]} vectors ...")
     codes_packed = rq.compute_codes(data)
-    if nbits % 8 == 0:
-        codes = codes_packed.astype(np.int32)
-    else:
-        codes = unpack_rq_codes(codes_packed, nbits, rq.M)
-    if codes_packed.ndim == 1:
-        n_bytes = (rq.M * nbits + 7) // 8
-        codes_packed = codes_packed.reshape(-1, n_bytes)
-    codes = codes.astype(np.int32)
+    codes = unpack_rq_codes(codes_packed, nbits, rq.M)
     if verbose:
         print(f"  done, codes.shape={codes.shape}\n")
     return codes
